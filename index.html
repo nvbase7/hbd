@@ -1506,13 +1506,18 @@
     </div>
   </div>
 
+  <!-- Finale Background Music -->
+  <audio id="khat-audio" src="khat.mp3" preload="auto" playsinline></audio>
+
   <script>
     (() => {
       'use strict';
 
       const CONFIG = {
         blowThreshold: 0.17,
-        blowDurationToOut: 0.95
+        blowDurationToOut: 0.95,
+        khatFadeInDuration: 3.5,
+        khatTargetVolume: 0.9
       };
 
       /* ==================== STATE & DOM REFERENCES ==================== */
@@ -1526,6 +1531,7 @@
         breathFill: document.getElementById('breath-meter-fill'),
         manualBlowBtn: document.getElementById('manual-blow-btn'),
         gratitudeCard: document.getElementById('gratitude-card'),
+        khatAudio: document.getElementById('khat-audio'),
         cakeSvg: document.querySelector('.cake-svg'),
         wickPoints: Array.from(document.querySelectorAll('.wick-point')),
         characters: [
@@ -1553,7 +1559,12 @@
         confettiWasActive: false,
         lightMode: false,
         ambientBaseline: 0.04,
-        calibrationSamples: 0
+        calibrationSamples: 0,
+        khatUnlocked: false,
+        khatUnlocking: false,
+        khatStarted: false,
+        khatSourceNode: null,
+        khatGainNode: null
       };
 
       /* ==================== HIGH-DPI CANVAS SETUP ==================== */
@@ -1629,6 +1640,108 @@
           state.audioCtx.resume().catch(() => {});
         }
         return state.audioCtx;
+      }
+
+      function unlockKhatAudio() {
+        const audio = dom.khatAudio;
+        if (!audio || state.khatUnlocked || state.khatUnlocking || state.khatStarted) return;
+
+        state.khatUnlocking = true;
+        audio.muted = true;
+        const playPromise = audio.play();
+        if (playPromise && typeof playPromise.then === 'function') {
+          playPromise
+            .then(() => {
+              state.khatUnlocked = true;
+              state.khatUnlocking = false;
+              if (!state.khatStarted) {
+                audio.pause();
+                audio.currentTime = 0;
+                audio.muted = false;
+              }
+            })
+            .catch(() => {
+              state.khatUnlocking = false;
+              if (!state.khatStarted) {
+                audio.muted = false;
+              }
+            });
+        } else {
+          state.khatUnlocking = false;
+          audio.muted = false;
+        }
+      }
+
+      function fadeInKhatAudio() {
+        const audio = dom.khatAudio;
+        if (!audio || state.khatStarted) return;
+        state.khatStarted = true;
+
+        const targetVol = CONFIG.khatTargetVolume;
+        const fadeSec = CONFIG.khatFadeInDuration;
+        let usingWebAudioGain = false;
+
+        // Route through Web Audio GainNode when hosted over http/https (ensures smooth fade-in on iOS Safari too)
+        if (window.location.protocol !== 'file:') {
+          try {
+            const ctx = ensureAudioContext();
+            if (!state.khatSourceNode) {
+              state.khatSourceNode = ctx.createMediaElementSource(audio);
+              state.khatGainNode = ctx.createGain();
+              state.khatGainNode.gain.setValueAtTime(0.0001, ctx.currentTime);
+              state.khatSourceNode.connect(state.khatGainNode);
+              state.khatGainNode.connect(ctx.destination);
+            }
+            usingWebAudioGain = true;
+          } catch (err) {
+            usingWebAudioGain = false;
+          }
+        }
+
+        audio.muted = false;
+        audio.currentTime = 0;
+        audio.volume = usingWebAudioGain ? 1 : 0;
+
+        const startVolumeRamp = () => {
+          if (usingWebAudioGain && state.khatGainNode && state.audioCtx) {
+            const now = state.audioCtx.currentTime;
+            state.khatGainNode.gain.cancelScheduledValues(now);
+            state.khatGainNode.gain.setValueAtTime(0.0001, now);
+            state.khatGainNode.gain.linearRampToValueAtTime(targetVol, now + fadeSec);
+          } else {
+            const fadeStart = performance.now();
+            const fadeMs = fadeSec * 1000;
+            const stepFade = (ts) => {
+              const progress = Math.min(1, (ts - fadeStart) / fadeMs);
+              // Gentle ease-in curve for a natural musical swell
+              const eased = progress < 0.5
+                ? 2 * progress * progress
+                : 1 - Math.pow(-2 * progress + 2, 2) / 2;
+              audio.volume = Math.min(1, Math.max(0, eased * targetVol));
+              if (progress < 1 && !audio.paused) {
+                requestAnimationFrame(stepFade);
+              }
+            };
+            requestAnimationFrame(stepFade);
+          }
+        };
+
+        const playPromise = audio.play();
+        if (playPromise && typeof playPromise.then === 'function') {
+          playPromise
+            .then(startVolumeRamp)
+            .catch(() => {
+              // Fallback if browser autoplay blocked playback before any user gesture
+              state.khatStarted = false;
+              const resumeOnGesture = () => {
+                fadeInKhatAudio();
+              };
+              window.addEventListener('pointerdown', resumeOnGesture, { once: true, passive: true });
+              window.addEventListener('keydown', resumeOnGesture, { once: true, passive: true });
+            });
+        } else {
+          startVolumeRamp();
+        }
       }
 
       let sharedNoiseBuffer = null;
@@ -1905,6 +2018,7 @@
 
       dom.micRetryBtn.addEventListener('click', () => {
         ensureAudioContext();
+        unlockKhatAudio();
         requestMicAndOpenCurtains(false);
       });
 
@@ -1913,12 +2027,14 @@
           if (state.audioCtx && state.audioCtx.state === 'suspended') {
             state.audioCtx.resume().catch(() => {});
           }
+          unlockKhatAudio();
         }, { passive: true });
       });
 
       // Manual blow hold fallback (button or Spacebar)
       const startManualBlow = () => {
         ensureAudioContext();
+        unlockKhatAudio();
         if (state.audioCtx) setupLiveBlowAndFlameSound(state.audioCtx);
         state.manualBlowing = true;
       };
@@ -2641,6 +2757,7 @@
         ribbonEngine.active = true;
         ribbonEngine.startTime = performance.now() / 1000;
         rebuildRibbonLayout();
+        fadeInKhatAudio();
 
         if (document.fonts && document.fonts.ready) {
           document.fonts.ready.then(() => {
